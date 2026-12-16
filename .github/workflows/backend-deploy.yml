@@ -1,0 +1,232 @@
+name: Manual Backend Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy after verifying the production target (false runs read-only preflight only)
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-production-deployment
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require master
+        run: &require_master |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == 'refs/heads/master' ]] || { echo 'Deployment is restricted to master.' >&2; exit 1; }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source SHA.' >&2; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify exact source
+        run: &verify_source |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo 'Checkout does not match the dispatch SHA.' >&2; exit 1; }
+      - name: Login to Azure
+        uses: azure/login@v2
+        with: &azure_login
+          client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_DD75B817A0A64D69A81226352FBAA5C6 }}
+          tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_19E926FB270A4504A4C11FAC738FDC94 }}
+          subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_4E33C29952DD42CB96A3C949003B9C76 }}
+      - name: Verify production target and incremental deployment mode
+        id: target
+        shell: bash
+        run: &verify_target |
+          set -euo pipefail
+          fail() { echo 'Production target or deployment mode could not be safely verified.' >&2; exit 1; }
+          subscription=$(az account show --query id --output tsv 2>/dev/null) || fail
+          sites=$(az resource list --resource-type Microsoft.Web/sites --name ballisticserver --output json 2>/dev/null) || fail
+          target=$(PREFLIGHT_SUBSCRIPTION="$subscription" PREFLIGHT_SITES="$sites" python3 -I - <<'PY'
+          import json, os, re, sys
+          try:
+              subscription = os.environ['PREFLIGHT_SUBSCRIPTION']
+              sites = json.loads(os.environ['PREFLIGHT_SITES'])
+              assert re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', subscription)
+              assert isinstance(sites, list) and len(sites) == 1
+              site = sites[0]
+              assert site['name'] == 'ballisticserver' and site['type'].lower() == 'microsoft.web/sites'
+              group = site['resourceGroup']
+              assert re.fullmatch(r'[a-zA-Z0-9_.()-]+', group)
+              expected = f'/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Web/sites/ballisticserver'
+              assert site['id'].lower() == expected.lower()
+              print(site['id'] + '\t' + group)
+          except (AssertionError, KeyError, TypeError, ValueError, AttributeError):
+              sys.exit(1)
+          PY
+          ) || fail
+          IFS=$'\t' read -r target_id resource_group <<< "$target"
+          site=$(az webapp show --ids "$target_id" --output json 2>/dev/null) || fail
+          configuration=$(az webapp config show --ids "$target_id" --output json 2>/dev/null) || fail
+          setting_names=$(az webapp config appsettings list --ids "$target_id" --query '[].name' --output json 2>/dev/null) || fail
+          selected_names=$(PREFLIGHT_SETTING_NAMES="$setting_names" python3 -I - <<'PY'
+          import json, os, sys
+          try:
+              names = json.loads(os.environ['PREFLIGHT_SETTING_NAMES'])
+              recognised = {'SCM_DO_BUILD_DURING_DEPLOYMENT', 'ENABLE_ORYX_BUILD', 'WEBSITE_RUN_FROM_PACKAGE', 'WEBSITE_RUN_FROM_ZIP', 'SCM_SCRIPT_GENERATOR_ARGS', 'SCM_BUILD_ARGS', 'SCM_BUILD_COMMAND', 'COMMAND', 'PRE_BUILD_COMMAND', 'POST_BUILD_COMMAND', 'SCM_POST_DEPLOYMENT_ACTIONS_PATH'}
+              assert isinstance(names, list) and all(isinstance(name, str) for name in names)
+              print(json.dumps([name for name in names if name.upper() in recognised]))
+          except (AssertionError, KeyError, TypeError, ValueError):
+              sys.exit(1)
+          PY
+          ) || fail
+          settings=$(az webapp config appsettings list --ids "$target_id" --query "[?contains(\`$selected_names\`, name)]" --output json 2>/dev/null) || fail
+          PREFLIGHT_TARGET_ID="$target_id" PREFLIGHT_SELECTED_NAMES="$selected_names" PREFLIGHT_SITE="$site" PREFLIGHT_CONFIGURATION="$configuration" PREFLIGHT_SETTINGS="$settings" python3 -I - <<'PY' || fail
+          import json, os, sys
+          try:
+              site = json.loads(os.environ['PREFLIGHT_SITE'])
+              configuration = json.loads(os.environ['PREFLIGHT_CONFIGURATION'])
+              settings = json.loads(os.environ['PREFLIGHT_SETTINGS'])
+              target_id = os.environ['PREFLIGHT_TARGET_ID']
+              assert site['id'].lower() == target_id.lower()
+              assert configuration['id'].lower() == (target_id + '/config/web').lower()
+              assert site['name'] == 'ballisticserver' and site['state'] == 'Running' and site['reserved'] is True
+              assert isinstance(site['hostNames'], list) and 'api.ballistic.im' in site['hostNames']
+              assert configuration['linuxFxVersion'] == 'PHP|8.4'
+              assert configuration['appCommandLine'] in ['bash /home/site/wwwroot/startup.sh', '/home/site/wwwroot/startup.sh']
+              assert isinstance(settings, list)
+              assert sorted(setting['name'] for setting in settings) == sorted(json.loads(os.environ['PREFLIGHT_SELECTED_NAMES']))
+              modes = {'SCM_DO_BUILD_DURING_DEPLOYMENT', 'ENABLE_ORYX_BUILD', 'WEBSITE_RUN_FROM_PACKAGE', 'WEBSITE_RUN_FROM_ZIP'}
+              commands = {'SCM_SCRIPT_GENERATOR_ARGS', 'SCM_BUILD_ARGS', 'SCM_BUILD_COMMAND', 'COMMAND', 'PRE_BUILD_COMMAND', 'POST_BUILD_COMMAND', 'SCM_POST_DEPLOYMENT_ACTIONS_PATH'}
+              seen = set()
+              for setting in settings:
+                  name, value = setting['name'].upper(), setting['value']
+                  assert name in modes | commands and name not in seen and isinstance(value, str)
+                  seen.add(name)
+                  assert value.lower() in ['', 'false', '0'] if name in modes else value == ''
+          except (AssertionError, KeyError, TypeError, ValueError, AttributeError):
+              sys.exit(1)
+          PY
+          printf 'resource_group=%s\n' "$resource_group" >> "$GITHUB_OUTPUT"
+          printf 'Verified ballisticserver / Production / api.ballistic.im for source %s. Incremental prebuilt deployment only; no Azure settings changed.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: preflight
+    if: ${{ needs.preflight.result == 'success' && inputs.deploy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      checksum: ${{ steps.package.outputs.checksum }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/backend
+    env:
+      APP_ENV: production
+      APP_DEBUG: 'false'
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ':memory:'
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify exact source
+        run: *verify_source
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+      - name: Install locked production dependencies
+        run: composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader
+      - name: Generate Wayfinder
+        run: php artisan wayfinder:generate --no-interaction
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+      - name: Build frontend assets
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+      - name: Stage and verify backend-only ZIP
+        id: package
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          source_dir="$GITHUB_WORKSPACE/apps/backend"
+          stage=$(mktemp -d "$RUNNER_TEMP/ballistic-backend.XXXXXX")
+          archive="$RUNNER_TEMP/backend-$GITHUB_SHA.zip"
+          entries=(app bootstrap config database public resources routes vendor artisan startup.sh nginx-default user.ini composer.json composer.lock)
+          [[ ! -d "$source_dir/lang" ]] || entries+=(lang)
+          for entry in "${entries[@]}"; do
+            [[ -e "$source_dir/$entry" ]] || { echo "Missing runtime entry: $entry" >&2; exit 1; }
+          done
+          tar -C "$source_dir" --exclude='.env*' --exclude='auth.json' --exclude='.git*' --exclude='.idea' --exclude='.vscode' \
+            --exclude='.aws' --exclude='.azure' --exclude='.ssh' --exclude='*.pem' --exclude='*.key' --exclude='*.p12' --exclude='*.pfx' \
+            --exclude='credentials*.json' --exclude='service-account*.json' --exclude='node_modules' --exclude='tests' --exclude='*.sqlite*' --exclude='*.db*' \
+            --exclude='storage' --exclude='bootstrap/cache/*.php' --exclude='public/hot' --exclude='public/storage' \
+            -cf - "${entries[@]}" | tar -C "$stage" -xf -
+          find "$stage" -type f \( -name '.env*' -o -name 'auth.json' -o -name '*.sqlite*' -o -name '*.db' \) -print -quit | grep -q . && { echo 'Private or database content in staging.' >&2; exit 1; }
+          find "$stage" -type l -print -quit | grep -q . && { echo 'Symlinks are not permitted in the deployment archive.' >&2; exit 1; }
+          [[ -f "$stage/public/build/manifest.json" && -f "$stage/vendor/autoload.php" && -f "$stage/public/.htaccess" ]] || exit 1
+          mkdir -p "$stage/storage/app/public" "$stage/storage/framework/cache/data" "$stage/storage/framework/sessions" "$stage/storage/framework/views" "$stage/storage/logs" "$stage/bootstrap/cache"
+          chmod 775 "$stage/storage" "$stage/storage/framework" "$stage/bootstrap/cache"
+          chmod +x "$stage/startup.sh"
+          (cd "$stage" && zip -qr "$archive" .)
+          manifest=$(unzip -Z1 "$archive")
+          grep -Eq '(^|/)(\.env[^/]*|auth\.json|[^/]*\.sqlite[^/]*|node_modules|tests)(/|$)|^bootstrap/cache/.*\.php$|^public/hot$' <<< "$manifest" && { echo 'Unsafe archive manifest.' >&2; exit 1; }
+          checksum=$(sha256sum "$archive" | cut -d ' ' -f1)
+          printf 'archive=%s\nchecksum=%s\n' "$archive" "$checksum" >> "$GITHUB_OUTPUT"
+          printf 'Built backend-only ZIP for exact source %s; excludes environment, SQLite data, storage payloads and generated caches.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-${{ github.sha }}
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: [preflight, build]
+    if: ${{ needs.preflight.result == 'success' && needs.build.result == 'success' && inputs.deploy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require master
+        run: *require_master
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-${{ github.sha }}
+          path: package
+      - name: Verify artifact checksum
+        env:
+          EXPECTED_CHECKSUM: ${{ needs.build.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_CHECKSUM" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  package/backend-%s.zip\n' "$EXPECTED_CHECKSUM" "$GITHUB_SHA" | sha256sum --check --strict
+      - name: Login to Azure
+        uses: azure/login@v2
+        with: *azure_login
+      - name: Verify production target and incremental deployment mode
+        id: target
+        shell: bash
+        run: *verify_target
+      - name: Deploy verified backend ZIP incrementally
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ballisticserver
+          slot-name: Production
+          resource-group-name: ${{ steps.target.outputs.resource_group }}
+          package: package/backend-${{ github.sha }}.zip
+          clean: 'false'

@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Re-ran the full backend Sail suite successfully
 - Re-ran frontend type-checking successfully
 
+## [0.17.07] - 2026-12-17
+
+### Added
+
+- **Manual backend deployment** — restored a master-only, SHA-pinned workflow with read-only Azure target, runtime and deployment-mode checks; the default performs preflight only, while explicit deployment uses a verified production-only ZIP and preserves existing runtime data with incremental deployment
+
+### Tests
+
+- Added offline workflow coverage for source guards, ambiguous or unsafe Azure targets, deployment modes and private/runtime-data archive exclusions, with a read-only workflow mount supporting the normal local Sail test path
+
 ## [0.17.06] - 2026-12-16
 
 ### Fixed
