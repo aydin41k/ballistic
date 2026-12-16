@@ -50,15 +50,6 @@ final class BallisticServer extends Server
     protected string $version = '0.16.1';
 
     /**
-     * The supported MCP protocol versions.
-     */
-    public array $supportedProtocolVersion = [
-        '2025-06-18',
-        '2025-03-26',
-        '2024-11-05',
-    ];
-
-    /**
      * The server capabilities.
      */
     public array $capabilities = [

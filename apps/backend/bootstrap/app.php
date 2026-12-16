@@ -20,7 +20,7 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
         // MCP routes are loaded automatically by Laravel\Mcp\Server\McpServiceProvider
-        // from routes/ai.php with prefix 'mcp', making the endpoint available at POST /mcp
+        // from routes/ai.php without a prefix; the server registers POST /mcp explicitly
     )
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->trustProxies(at: '*');
