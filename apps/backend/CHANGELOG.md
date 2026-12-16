@@ -24,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Re-ran the full backend Sail suite successfully
 - Re-ran frontend type-checking successfully
 
+## [0.17.06] - 2026-12-16
+
+### Fixed
+
+- **MCP endpoint registration** — explicitly registered the intended `/mcp` endpoint because Laravel MCP loads `routes/ai.php` without a prefix, preserving the existing authentication, token scopes and feature gates
+- **MCP protocol negotiation** — removed Ballistic's stale protocol-version override so it inherits the installed Laravel MCP versions, including `2025-11-25`
+
+### Tests
+
+- Added real HTTP regression coverage for the endpoint and `2025-11-25` negotiation, plus an upstream-derived protocol matrix covering initialisation, discovery, item operations, ownership isolation and access gates
+
 ## [0.17.05] - 2026-07-12
 
 ### Added
